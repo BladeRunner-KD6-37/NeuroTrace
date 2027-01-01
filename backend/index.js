@@ -1,27 +1,70 @@
-const express = require("express");
-const cors = require("cors");
-require("dotenv").config();
+const app = require('./src/app');
+const env = require('./src/config/env');
+const { closeMongo, connectMongo } = require('./src/config/mongo');
+const { closePostgres, syncPostgres, verifyPostgres } = require('./src/config/postgres');
+require('./src/models/postgres');
 
-const app = express();
+let server;
+let shuttingDown = false;
 
-app.use(cors());
-app.use(express.json());
+async function startServer() {
+  await connectMongo();
+  await verifyPostgres();
 
-// Basic route
-app.get("/", (req, res) => {
-    res.send("NeuroTrace API is running!");
-});
+  if (process.env.NODE_ENV === 'development') {
+    await syncPostgres();
+  }
 
-// Test API route
-app.get("/api/health", (req, res) => {
-    res.json({
-        status: "success",
-        message: "Server is healthy"
+  return new Promise((resolve, reject) => {
+    server = app.listen(env.PORT, () => {
+      console.log(`NeuroTrace API listening on port ${env.PORT}`);
+      process.once('SIGINT', () => shutdown('SIGINT'));
+      process.once('SIGTERM', () => shutdown('SIGTERM'));
+      resolve(server);
     });
-});
+    server.once('error', reject);
+  });
+}
 
-const PORT = process.env.PORT || 5000;
+async function shutdown(signal) {
+  if (shuttingDown) {
+    return;
+  }
 
-app.listen(PORT, () => {
-    console.log(`Server running on port ${PORT}`);
+  shuttingDown = true;
+  console.log(`${signal} received; shutting down gracefully.`);
+
+  if (server) {
+    try {
+      await new Promise((resolve, reject) => {
+        server.close((error) => (error ? reject(error) : resolve()));
+      });
+    } catch (error) {
+      console.error('HTTP server shutdown failed:', error.message);
+      process.exitCode = 1;
+    }
+  }
+
+  const results = await Promise.allSettled([closeMongo(), closePostgres()]);
+  results.forEach((result) => {
+    if (result.status === 'rejected') {
+      console.error('Database shutdown failed:', result.reason.message);
+      process.exitCode = 1;
+    }
+  });
+
+  console.log('Shutdown complete.');
+}
+
+startServer().catch(async (error) => {
+  console.error('Server startup failed:', error.message);
+
+  const results = await Promise.allSettled([closeMongo(), closePostgres()]);
+  results.forEach((result) => {
+    if (result.status === 'rejected') {
+      console.error('Database cleanup failed:', result.reason.message);
+    }
+  });
+
+  process.exitCode = 1;
 });
